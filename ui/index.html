@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Барва — карткова гра</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <canvas id="table" aria-label="Ігровий стіл"></canvas>
+
+  <div id="hud" hidden>
+    <header class="brand">
+      <span class="wordmark">Барва</span>
+      <span id="meta" class="meta"></span>
+    </header>
+
+    <nav class="toolbar">
+      <button id="btn-sound" class="icon" type="button" title="Звук (M)" aria-label="Звук">
+        <svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="on" d="M16 8.5a5 5 0 0 1 0 7M18.6 6a8.6 8.6 0 0 1 0 12"/><path class="off" d="M16 9l5 6M21 9l-5 6"/></svg>
+      </button>
+      <button id="btn-help" class="icon" type="button" title="Правила" aria-label="Правила">
+        <svg viewBox="0 0 24 24"><path d="M9.2 9a2.9 2.9 0 1 1 4.3 2.6c-1 .55-1.5 1.1-1.5 2.4"/><circle cx="12" cy="18" r="1.1" class="fill"/></svg>
+      </button>
+      <button id="btn-menu" class="icon" type="button" title="Нова гра" aria-label="Нова гра">
+        <svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/></svg>
+      </button>
+    </nav>
+
+    <div id="plates"></div>
+
+    <div class="status">
+      <span id="colour-chip" class="chip" hidden><img id="colour-icon" alt=""><span id="colour-name"></span></span>
+    </div>
+
+    <div id="turn-banner" class="turn-banner"></div>
+
+    <div class="actions">
+      <button id="btn-hint" class="btn ghost" type="button" title="Порада рушія (H)">Порада</button>
+      <button id="btn-draw" class="btn" type="button" title="Взяти карту (D)" hidden>Взяти карту</button>
+      <button id="btn-pass" class="btn" type="button" title="Лишити карту (P)" hidden>Лишити</button>
+      <button id="btn-call" class="btn call" type="button" title="Остання карта (U)" hidden><span>Одна!</span></button>
+      <button id="btn-catch" class="btn catch" type="button" title="Суперник не сказав «Одна!» (C)" hidden>Піймати!</button>
+    </div>
+
+    <aside id="hint" class="hint" hidden></aside>
+  </div>
+
+  <div id="bubbles" aria-hidden="true"></div>
+  <div id="toast" class="toast" hidden></div>
+  <div id="live" class="sr-only" aria-live="polite"></div>
+
+  <div id="picker" class="overlay clear" hidden>
+    <div class="picker" role="dialog" aria-label="Виберіть колір">
+      <p>Який колір?</p>
+      <div class="petals">
+        <button type="button" data-color="R"></button>
+        <button type="button" data-color="Y"></button>
+        <button type="button" data-color="G"></button>
+        <button type="button" data-color="B"></button>
+      </div>
+      <button id="picker-cancel" class="btn" type="button">Скасувати</button>
+    </div>
+  </div>
+
+  <div id="menu" class="overlay">
+    <form class="panel menu" onsubmit="return false">
+      <h1>Барва</h1>
+      <p class="lede">Карткова гра, де перемагає той, хто першим залишиться без карт.</p>
+      <div class="segmented mode" id="mode">
+        <button type="button" data-mode="solo" class="on">Проти ботів</button>
+        <button type="button" data-mode="friends">З друзями</button>
+      </div>
+      <p id="invited" class="lede" hidden></p>
+      <label id="name-field" class="field" hidden>Ваше ім'я
+        <input id="name" maxlength="14" autocomplete="off" spellcheck="false">
+      </label>
+      <div id="setup">
+      <fieldset>
+        <legend>Суперники</legend>
+        <div class="segmented" data-name="players">
+          <button type="button" data-value="2">Один</button>
+          <button type="button" data-value="3">Двоє</button>
+          <button type="button" data-value="4" class="on">Троє</button>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Як грають суперники</legend>
+        <div class="segmented" data-name="level">
+          <button type="button" data-value="easy">Легко</button>
+          <button type="button" data-value="medium">Уважно</button>
+          <button type="button" data-value="hard" class="on">На повну</button>
+        </div>
+        <p id="level-note" class="note"></p>
+      </fieldset>
+      <fieldset>
+        <legend>Партія</legend>
+        <div class="segmented" data-name="target">
+          <button type="button" data-value="0">Один раунд</button>
+          <button type="button" data-value="200" class="on">До 200</button>
+          <button type="button" data-value="500">До 500</button>
+        </div>
+      </fieldset>
+      </div>
+      <button id="btn-start" class="btn primary" type="button">Роздати карти</button>
+      <button id="btn-create" class="btn primary" type="button" hidden>Створити кімнату</button>
+      <div id="join-row" class="join" hidden>
+        <input id="code" maxlength="6" placeholder="Код кімнати" aria-label="Код кімнати" autocomplete="off" spellcheck="false">
+        <button id="btn-join" class="btn" type="button">Увійти</button>
+      </div>
+      <button id="btn-own" class="link" type="button" hidden>Створити свою кімнату</button>
+      <button id="btn-resume" class="link" type="button" hidden>Повернутися до гри</button>
+      <button id="btn-quit" class="link" type="button" hidden>Вийти з кімнати</button>
+    </form>
+  </div>
+
+  <div id="lobby" class="overlay soft" hidden>
+    <div class="panel lobby" role="dialog" aria-labelledby="lobby-title">
+      <h2 id="lobby-title"></h2>
+      <p class="lede">Надішліть друзям посилання. Порожні місця займуть боти.</p>
+      <ul id="lobby-seats"></ul>
+      <div class="join">
+        <input id="invite" readonly aria-label="Посилання-запрошення">
+        <button id="btn-copy" class="btn" type="button">Копіювати</button>
+      </div>
+      <p id="local-note" class="note" hidden>Це посилання відкриється лише на цьому комп'ютері. Щоб грати з друзями, сервер треба запустити там, куди вони дістануться.</p>
+      <button id="btn-deal" class="btn primary" type="button">Почати гру</button>
+      <p id="waiting" class="note" hidden></p>
+      <button id="btn-lobby-leave" class="link" type="button">Вийти</button>
+    </div>
+  </div>
+
+  <div id="result" class="overlay soft" hidden>
+    <div class="panel result" role="dialog" aria-labelledby="result-title">
+      <h2 id="result-title"></h2>
+      <p id="result-sub" class="lede"></p>
+      <table>
+        <thead><tr><th>Гравець</th><th>Лишилося в руці</th><th>Рахунок</th></tr></thead>
+        <tbody id="result-rows"></tbody>
+      </table>
+      <button id="btn-next" class="btn primary" type="button">Далі</button>
+      <button id="btn-leave" class="link" type="button">Змінити налаштування</button>
+    </div>
+  </div>
+
+  <div id="help" class="overlay soft" hidden>
+    <div class="panel help" role="dialog" aria-label="Правила">
+      <h2>Як грати</h2>
+      <p>Кладіть карту того самого <b>кольору</b> або з тією самою <b>цифрою чи знаком</b>, що й верхня. Хто першим позбудеться всіх карт, забирає очки з чужих рук.</p>
+      <ul>
+        <li><b>Пропуск</b> — наступний гравець не ходить.</li>
+        <li><b>Розворот</b> — напрямок ходу міняється. Удвох це пропуск.</li>
+        <li><b>+2</b> — наступний бере дві карти й пропускає хід.</li>
+        <li><b>Чотири пелюстки</b> — ви називаєте колір.</li>
+        <li><b>+4</b> — те саме, і наступний бере чотири. Лише коли в руці немає поточного кольору.</li>
+      </ul>
+      <p>Коли лишається одна карта, натисніть <b>«Одна!»</b>, інакше суперник може змусити взяти дві.</p>
+      <p class="keys">Клавіші: <kbd>←</kbd> <kbd>→</kbd> вибір карти, <kbd>Enter</kbd> хід, <kbd>D</kbd> взяти, <kbd>P</kbd> лишити, <kbd>U</kbd> «Одна!», <kbd>H</kbd> порада, <kbd>C</kbd> піймати, <kbd>M</kbd> звук.</p>
+      <button id="btn-help-close" class="btn primary" type="button">Зрозуміло</button>
+    </div>
+  </div>
+
+  <div id="fatal" class="overlay" hidden><div class="panel"><h2>Не вдалося відкрити стіл</h2><p id="fatal-text"></p></div></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
