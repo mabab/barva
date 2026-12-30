@@ -45,8 +45,8 @@ One human against one to three bots, at three strengths (noisy heuristic, heuris
 search), for one round or to 200 / 500 points. Click a card to play it, the deck to draw; `H` asks
 the engine for advice. Keys: arrows and Enter, `D`, `P`, `U` (last card), `H`, `M` (sound).
 
-The server holds the game and the rules; the page only animates the events it returns. It listens
-on 127.0.0.1 only and keeps games in memory (restarting it drops them).
+The server holds the game and the rules; the page only animates the events it returns. By default it
+listens on 127.0.0.1 only; games live in memory (restarting it drops them).
 
 | File | |
 |---|---|
@@ -77,6 +77,7 @@ By default the server answers only this computer. To let others in:
 Multiplayer needs this server running somewhere: static hosting or a CDN alone cannot do it.
 On the public internet put HTTPS in front (tokens travel in request bodies). A reverse proxy on
 the same machine must either send `Host: localhost` or the server must be started with `--host`.
+Behind a proxy on the same machine solo-game bots may use every core.
 There is no rate limiting: someone determined can fill the 200 rooms or keep the processor busy.
 
 ## Request

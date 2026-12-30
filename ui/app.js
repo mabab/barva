@@ -1348,6 +1348,8 @@ function wire() {
     openMenu(false);
   };
   $('btn-catch').onclick = catchOne;
+  // The page's security policy allows no inline handlers.
+  document.querySelector('.menu').addEventListener('submit', (e) => e.preventDefault());
   $('btn-create').onclick = createRoom;
   $('btn-join').onclick = joinRoom;
   $('btn-quit').onclick = quitRoom;

@@ -75,8 +75,14 @@ fn new_code() -> String {
         .collect()
 }
 
+/// Characters that take no space or turn the text around, so a name could pass for another.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
 fn clean_name(raw: &str) -> String {
-    let name: String = raw.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(14).collect();
+    let visible: String = raw.chars().filter(|&c| !c.is_control() && !invisible(c)).collect();
+    let name: String = visible.trim().chars().take(14).collect();
     if name.is_empty() {
         "Гість".into()
     } else {
@@ -215,7 +221,7 @@ impl Room {
         let frames = match &self.table {
             None => Vec::new(),
             Some(table) => {
-                let missed = self.log.front().is_some_and(|f| f.seq > since + 1);
+                let missed = self.log.front().is_some_and(|f| f.seq > since.saturating_add(1));
                 if resume || missed {
                     vec![self.view(table, self.seq, &[], seat, true)]
                 } else {
@@ -258,8 +264,12 @@ impl Rooms {
             code = new_code();
         }
         let mut seats: Vec<Option<Member>> = (0..size).map(|_| None).collect();
+        let mut name = clean_name(req.get("name").and_then(Value::str).unwrap_or(""));
+        if BOT_NAMES.iter().any(|b| b.to_lowercase() == name.to_lowercase()) {
+            name = format!("{name} 1");
+        }
         seats[0] = Some(Member {
-            name: clean_name(req.get("name").and_then(Value::str).unwrap_or("")),
+            name,
             token: token.clone(),
             seen: Instant::now(),
         });
@@ -295,7 +305,9 @@ impl Rooms {
             }
             let free = room.seats.iter().position(Option::is_none).ok_or("the room is full")?;
             let mut name = clean_name(text("name"));
-            if room.seats.iter().flatten().any(|m| m.name == name) {
+            let lower = name.to_lowercase();
+            let taken = room.seats.iter().flatten().map(|m| m.name.as_str()).chain(BOT_NAMES);
+            if taken.into_iter().any(|other| other.to_lowercase() == lower) {
                 name = format!("{name} {}", free + 1);
             }
             let token = format!("{:016x}{:016x}", random_u64(), random_u64());
@@ -405,6 +417,18 @@ mod tests {
         for n in ["nan", "inf", "-inf", "-3", "1e300"] {
             call(&rooms, "/api/room/create", &format!(r#"{{"players":{n},"target":{n}}}"#)).expect(n);
         }
+    }
+
+    #[test]
+    fn names_cannot_pass_for_others() {
+        assert_eq!(clean_name("\u{202e}Оля\u{200b}"), "Оля");
+        let rooms = Rooms::default();
+        let a = call(&rooms, "/api/room/create", r#"{"name":"остап","players":3}"#).unwrap();
+        let code = text(&a, "code");
+        call(&rooms, "/api/room/join", &format!(r#"{{"code":"{code}","name":"ОСТАП 1"}}"#)).unwrap();
+        let news = call(&rooms, "/api/room/poll", &format!(r#"{{"code":"{code}","token":"{}","since":1e300}}"#, text(&a, "token"))).unwrap();
+        let members: Vec<&str> = news.get("members").and_then(Value::arr).unwrap().iter().filter_map(Value::str).collect();
+        assert_eq!(members, ["остап 1", "ОСТАП 1 2"]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::card::*;
 use crate::game::Move;
@@ -19,6 +19,11 @@ use crate::wire::{events_json, move_json, state_json};
 const MAX_BODY: usize = 16 * 1024;
 const MAX_GAMES: usize = 32;
 const MAX_CONNECTIONS: usize = 128;
+/// The whole request must arrive within this, however slowly it trickles.
+const REQUEST_TIME: Duration = Duration::from_secs(10);
+/// A solo game untouched this long may make way for a new one.
+const GAME_IDLE: Duration = Duration::from_secs(10 * 60);
+const SAFETY: &str = "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; frame-ancestors 'none'\r\n";
 
 const ASSETS: &[(&str, &str, &str)] = &[
     ("/", "text/html; charset=utf-8", include_str!("../ui/index.html")),
@@ -32,9 +37,24 @@ const ASSETS: &[(&str, &str, &str)] = &[
 ];
 
 struct Games {
-    next: u64,
-    /// By a random id, so nobody can play another person's game; the number is its age.
-    tables: HashMap<u64, (u64, Arc<Mutex<Table>>)>,
+    /// By a random id, so nobody can play another person's game; with the last use.
+    tables: HashMap<u64, (Instant, Arc<Mutex<Table>>)>,
+}
+
+struct Deadline {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
 }
 
 struct Shared {
@@ -55,7 +75,7 @@ pub fn run(host: IpAddr, port: u16, ui_dir: Option<PathBuf>) -> std::io::Result<
         println!("Барва слухає {host}:{port}. Інші гравці відкривають http://<адреса цього комп'ютера>:{port}");
     }
     let shared = Arc::new(Shared {
-        games: Mutex::new(Games { next: 1, tables: HashMap::new() }),
+        games: Mutex::new(Games { tables: HashMap::new() }),
         rooms: Rooms::default(),
         ui_dir,
         local: host.is_loopback(),
@@ -84,9 +104,8 @@ pub fn run(host: IpAddr, port: u16, ui_dir: Option<PathBuf>) -> std::io::Result<
 }
 
 fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut reader = BufReader::new(stream.try_clone()?).take((MAX_BODY * 2) as u64);
+    let mut reader = BufReader::new(Deadline { stream: stream.try_clone()?, until: Instant::now() + REQUEST_TIME }).take((MAX_BODY * 2) as u64);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
@@ -95,6 +114,7 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
 
     let mut length = 0usize;
     let mut host_ok = false;
+    let mut json_type = false;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
@@ -104,10 +124,12 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
                 length = v.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("content-type") {
+                json_type = v.to_ascii_lowercase().starts_with("application/json");
             } else if k.eq_ignore_ascii_case("host") {
                 // A local server refuses other names pointing at it (DNS rebinding).
                 let name = v.rsplit_once(':').map_or(v, |x| x.0);
-                host_ok = name == "127.0.0.1" || name == "localhost";
+                host_ok = name == "127.0.0.1" || name == "localhost" || name == "[::1]";
             }
         }
     }
@@ -129,6 +151,10 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     if method != "POST" || length > MAX_BODY {
         return reply(stream, "400 Bad Request", "text/plain", b"bad request");
     }
+    // Another site can post to us without asking the browser first, but not with this type.
+    if !json_type {
+        return reply(stream, "415 Unsupported Media Type", "text/plain", b"expected JSON");
+    }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
     let request = std::str::from_utf8(&body).ok().and_then(|b| json::parse(b).ok());
@@ -146,7 +172,7 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
 fn reply(mut stream: TcpStream, status: &str, mime: &str, body: &[u8]) -> std::io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{SAFETY}Connection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
@@ -168,22 +194,27 @@ fn api(path: &str, req: &Value, shared: &Shared) -> Result<String, &'static str>
         if !shared.local {
             table.threads = table.threads.min(2);
         }
-        let mut g = shared.games.lock().unwrap();
         // Below 2^52, so a browser keeps every digit.
         let id = random_u64() >> 12;
-        let age = g.next;
-        g.next += 1;
+        let mut g = shared.games.lock().unwrap_or_else(|e| e.into_inner());
         if g.tables.len() >= MAX_GAMES {
-            let oldest = g.tables.iter().min_by_key(|(_, v)| v.0).map(|(&k, _)| k).unwrap();
-            g.tables.remove(&oldest);
+            g.tables.retain(|_, v| v.0.elapsed() < GAME_IDLE);
+            if g.tables.len() >= MAX_GAMES {
+                return Err("the server is full");
+            }
         }
         let out = response(id, &table, &events);
-        g.tables.insert(id, (age, Arc::new(Mutex::new(table))));
+        g.tables.insert(id, (Instant::now(), Arc::new(Mutex::new(table))));
         return Ok(out);
     }
 
     let id = req.get("game").and_then(Value::num).ok_or("missing game")? as u64;
-    let table = shared.games.lock().unwrap().tables.get(&id).map(|v| v.1.clone()).ok_or("unknown game")?;
+    let table = {
+        let mut g = shared.games.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.tables.get_mut(&id).ok_or("unknown game")?;
+        entry.0 = Instant::now();
+        entry.1.clone()
+    };
     // A panic in an earlier request must not wedge the table.
     let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
     let events = match path {
