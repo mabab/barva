@@ -1,0 +1,8 @@
+Package {
+    name: "barva"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["barva_new", "barva_call", "barva_now"],
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

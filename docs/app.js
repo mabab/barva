@@ -3,6 +3,7 @@ import { Scene, CARD_T, pose } from './scene.js';
 import * as sound from './sound.js';
 import { layoutFor } from './layout.js';
 import { RoomLink, remembered, forget } from './room.js';
+import { api } from './api.js';
 
 const params = new URLSearchParams(location.search);
 // ?manual hands the clock to a test harness so single frames can be captured.
@@ -13,6 +14,16 @@ const ms = (v) => v * speed;
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('table');
+
+const CODE_LENGTH = 12;
+/** What was typed or pasted, without spaces and dashes. */
+function tidyCode(text) {
+  return text.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LENGTH);
+}
+/** In groups of four, easier to read out. */
+function shownCode(code) {
+  return code.match(/.{1,4}/g)?.join('-') ?? '';
+}
 
 const BOTS = [null, { name: 'Марічка', motif: 'R' }, { name: 'Остап', motif: 'B' }, { name: 'Соломія', motif: 'G' }];
 const LEVEL_NOTES = {
@@ -40,7 +51,9 @@ let pendingWild = null;
 let armed = false;
 // Set while playing in a room with other people.
 let net = null;
-let mode = params.has('room') ? 'join' : 'solo';
+// The room code travels after '#', which browsers never send to the web server.
+const invitedCode = () => tidyCode(new URLSearchParams(location.hash.slice(1)).get('room') ?? '');
+let mode = invitedCode() ? 'join' : 'solo';
 let settings = { players: 4, level: 'hard', target: 200 };
 
 /* ---------- layout ---------- */
@@ -598,7 +611,7 @@ async function animate(events) {
   }
 }
 
-/** Puts right anything the animations may have left out of step with the server. */
+/** Puts right anything the animations may have left out of step with the engine. */
 function reconcile() {
   const want = [...state.hand].sort();
   const have = hands[0].map((c) => c.face).sort();
@@ -618,14 +631,7 @@ function reconcile() {
   while (discard.length > state.discard) scene.remove(discard.shift());
 }
 
-/* ---------- talking to the server ---------- */
-
-async function api(path, body) {
-  const res = await fetch(`api/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-  if (!res.ok || data.error) throw new Error(data.error ?? `HTTP ${res.status}`);
-  return data;
-}
+/* ---------- talking to the engine ---------- */
 
 async function apply(data, mine) {
   state = data.state;
@@ -640,11 +646,11 @@ async function apply(data, mine) {
 function fail(error) {
   console.error(error);
   if (String(error.message).includes('unknown game')) {
-    toast('Сервер перезапустився — почніть нову гру.');
+    toast('Гру втрачено — почніть нову.');
     openMenu(false);
     return;
   }
-  toast(ERRORS[error.message] ?? (navigator.onLine === false || error instanceof TypeError ? 'Сервер гри не відповідає. Перевірте, чи запущено «uno ui».' : `Помилка: ${error.message}`));
+  toast(ERRORS[error.message] ?? (navigator.onLine === false ? 'Немає інтернету.' : `Помилка: ${error.message}`));
 }
 
 // Lets the others play until it is your turn again.
@@ -968,7 +974,7 @@ function drawMenu() {
   $('mode').hidden = inRoom || mode === 'join';
   $('mode').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
   $('invited').hidden = inRoom || mode !== 'join';
-  $('invited').textContent = `Вас запрошено в кімнату ${$('code').value}`;
+  $('invited').textContent = `Вас запрошено в кімнату ${shownCode(tidyCode($('code').value))}`;
   $('name-field').hidden = inRoom || !friends;
   $('setup').hidden = inRoom || mode === 'join';
   $('btn-start').hidden = inRoom || friends;
@@ -987,13 +993,14 @@ const ERRORS = {
   'not in this room': 'Вас більше немає в цій кімнаті.',
   'the room is full': 'У кімнаті вже немає вільних місць.',
   'the game has already started': 'Ця гра вже почалася.',
-  'the server is full': 'Сервер переповнений, спробуйте пізніше.',
+  'no signal': 'Не вдалося знайти посередника для з’єднання. Перевірте інтернет і спробуйте ще раз.',
+  'no direct connection': 'Браузери не змогли з’єднатися напряму. Таке буває в мобільних і корпоративних мережах.',
+  'host is unreachable': 'Немає зв’язку з тим, хто створив кімнату.',
 };
 
 const roomLink = (code) => {
   const url = new URL(location.href);
-  if (code) url.searchParams.set('room', code);
-  else url.searchParams.delete('room');
+  url.hash = code ? `room=${code}` : '';
   return url;
 };
 
@@ -1007,25 +1014,35 @@ function myName() {
   return name;
 }
 
-async function createRoom() {
+/** Runs a room request once at a time, showing that the browsers are still finding each other. */
+async function reach(button, work) {
+  const buttons = [$('btn-create'), $('btn-join')];
+  if (buttons.some((b) => b.disabled)) return;
+  const label = button.textContent;
+  buttons.forEach((b) => (b.disabled = true));
+  button.textContent = 'З’єднуємо…';
   try {
-    enterRoom(await api('room/create', { name: myName(), players: settings.players, level: settings.level, target: settings.target }));
+    enterRoom(await work());
   } catch (error) {
     fail(error);
+  } finally {
+    buttons.forEach((b) => (b.disabled = false));
+    button.textContent = label;
   }
 }
 
+function createRoom() {
+  return reach($('btn-create'), () =>
+    api('room/create', { name: myName(), players: settings.players, level: settings.level, target: settings.target }));
+}
+
 async function joinRoom() {
-  const code = $('code').value.trim().toUpperCase();
-  if (code.length !== 6) {
-    toast('Код кімнати складається з шести знаків.');
+  const code = tidyCode($('code').value);
+  if (code.length !== CODE_LENGTH) {
+    toast('Код кімнати складається з дванадцяти знаків.');
     return;
   }
-  try {
-    enterRoom(await api('room/join', { code, name: myName() }));
-  } catch (error) {
-    fail(error);
-  }
+  await reach($('btn-join'), () => api('room/join', { code, name: myName() }));
 }
 
 function enterRoom(seat, resume = false) {
@@ -1044,6 +1061,8 @@ function enterRoom(seat, resume = false) {
   }, resume);
   net = link;
   net.started = false;
+  net.hosted = Boolean(seat.hosted);
+  net.friends = 0;
 }
 
 /** Leaves the room for good, if in one. */
@@ -1093,6 +1112,7 @@ function quitRoom() {
 
 function onNews(news) {
   net.host = news.host;
+  net.friends = news.members.filter((name) => name !== null).length - 1;
   net.hostName = news.host_name;
   if (!news.started) {
     showLobby(news);
@@ -1111,7 +1131,7 @@ function onNews(news) {
 function showLobby(news) {
   $('menu').hidden = true;
   $('lobby').hidden = false;
-  $('lobby-title').textContent = `Кімната ${news.code}`;
+  $('lobby-title').textContent = `Кімната\n${shownCode(news.code)}`;
   const rows = news.members.map((name, i) => {
     const li = document.createElement('li');
     li.textContent = name ?? 'вільне місце';
@@ -1124,6 +1144,7 @@ function showLobby(news) {
   $('local-note').hidden = !['127.0.0.1', 'localhost'].includes(location.hostname);
   $('btn-deal').hidden = !news.host;
   $('waiting').hidden = news.host;
+  $('keep-open').hidden = !net.hosted;
   $('waiting').textContent = `Чекаємо, поки ${news.host_name} почне гру.`;
 }
 
@@ -1329,6 +1350,8 @@ function wire() {
     }
   });
   addEventListener('keydown', onKey);
+  // Closing this tab would end the game for everyone who joined it.
+  addEventListener('beforeunload', (e) => net?.hosted && net.friends > 0 && e.preventDefault());
   addEventListener('resize', resize);
   $('btn-draw').onclick = () => act('act', { action: 'draw' });
   $('btn-pass').onclick = () => act('act', { action: 'pass' });
@@ -1544,13 +1567,20 @@ async function start() {
   } catch {
     // No name remembered.
   }
-  const invited = (params.get('room') ?? '').toUpperCase().slice(0, 6);
+  const invited = invitedCode();
   const seat = remembered();
-  $('code').value = invited;
+  $('code').value = shownCode(invited);
+  // An invite link pasted into this very tab changes only the part after '#'.
+  addEventListener('hashchange', () => location.reload());
   if (!invited) mode = 'solo';
   openMenu(false);
   // A reload goes back to the same chair.
-  if (seat && seat.code === invited) enterRoom(seat, true);
+  if (seat && seat.code === invited && seat.hosted) {
+    // The room lived in this tab, so the reload closed it.
+    forget();
+    history.replaceState(null, '', roomLink(null));
+    toast('Сторінку перезавантажено, тож вашу кімнату закрито. Створіть нову.');
+  } else if (seat && seat.code === invited) enterRoom(seat, true);
   else if (params.has('autostart')) newGame();
   document.documentElement.dataset.ready = '1';
 }

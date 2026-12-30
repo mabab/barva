@@ -1,0 +1,420 @@
+namespace barva
+
+// A multiplayer room, held in the host's browser. People join by code, bots fill the empty
+// seats, and every change is kept as a short log that each player reads from their chair.
+// Bots move when somebody asks for news, so nothing runs on its own.
+
+/// A player who has not asked for news this long is played for.
+const AWAY_MS: u64 = 30000
+const KEPT: u64 = 64
+const MOVE_PAUSE_MS: u64 = 1400
+/// Long enough for the cards to be dealt on screen.
+const DEAL_PAUSE_MS: u64 = 7000
+/// How long a forgotten call stays unnoticed by the bots.
+const CATCH_PAUSE_MS: u64 = 3000
+
+fn bot_name(i: u64) -> str {
+    match i {
+        0 => "Тарас",
+        1 => "Марічка",
+        2 => "Остап",
+        _ => "Соломія",
+    }
+}
+
+pub struct Member {
+    pub name: str
+    pub token: str
+    pub seen: u64
+}
+
+pub struct Frame {
+    pub seq: u64
+    /// One rendering per seat; empty for seats without a person.
+    pub views: Vec<str>
+}
+
+pub struct Room {
+    pub code: str
+    pub seats: Vec<Option<Member>>
+    pub level: Level
+    pub target: u64
+    pub table: Option<Table>
+    pub seq: u64
+    pub log: Vec<Frame>
+    pub moved: u64
+    pub pause: u64
+}
+
+/// Characters that take no space or turn the text around, so a name could pass for another.
+fn hidden(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 173 || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x2069) || c == 0xFEFF
+}
+
+/// Lower case for the Latin and Cyrillic letters names are written in.
+fn lower(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 65 && c <= 90 {
+            std.text.push_scalar(mut out, c + 32)
+        } else if c >= 0x410 && c <= 0x42F {
+            std.text.push_scalar(mut out, c + 32)
+        } else if c >= 0x400 && c <= 0x40F {
+            std.text.push_scalar(mut out, c + 80)
+        } else if c == 0x490 {
+            std.text.push_scalar(mut out, 0x491)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn clean_name(raw: str) -> str {
+    let visible: str = ""
+    for ch in raw.chars() {
+        let c: u32 = ch
+        if !hidden(c) { std.text.push_scalar(mut visible, c) }
+    }
+    let trimmed = visible.trim()
+    let name: str = ""
+    let count: u64 = 0
+    for ch in trimmed.chars() {
+        if count == 14 { break }
+        let c: u32 = ch
+        std.text.push_scalar(mut name, c)
+        count = count + 1
+    }
+    if name.len() == 0 { return "Гість" }
+    name
+}
+
+/// Twelve characters, 60 bits: the code is the only secret, and it must withstand guessing by
+/// somebody who watches the public brokers.
+fn new_code(mut rng: Rng) -> str {
+    let letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let r = rng.next()
+    let out: str = ""
+    for _ in 0..12 {
+        let at = r % 32
+        out.push(letters[at..at + 1])
+        r = r / 32
+    }
+    out
+}
+
+fn new_token(mut rng: Rng) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for _ in 0..2 {
+        let r = rng.next()
+        for _ in 0..16 {
+            let at = r % 16
+            out.push(digits[at..at + 1])
+            r = r / 16
+        }
+    }
+    out
+}
+
+/// A fresh room with its creator in the first chair. `code_seed` and `token_seed` must be
+/// independent: the code is shared, the token is secret.
+pub fn Room.create(size: u64, level: Level, target: u64, name: str, now: u64, code_seed: u64, token_seed: u64) -> Room {
+    let chosen = clean_name(name)
+    let plain = lower(chosen)
+    for i in 0..4 {
+        if lower(bot_name(i)) == plain {
+            chosen.push(" 1")
+            break
+        }
+    }
+    let token_rng = Rng { state: token_seed }
+    let code_rng = Rng { state: code_seed }
+    let seats: Vec<Option<Member>> = []
+    seats.push(.Some(Member { name: chosen, token: new_token(mut token_rng), seen: now }))
+    for _ in 1..std.num.clamp(size, 2u64, 4u64) { seats.push(.None) }
+    Room {
+        code: new_code(mut code_rng),
+        seats: seats,
+        level: level,
+        target: target,
+        table: .None,
+        seq: 0,
+        log: [],
+        moved: now,
+        pause: MOVE_PAUSE_MS,
+    }
+}
+
+pub fn Room.token_of(r: Room, seat: u64) -> str {
+    match r.seats[seat] {
+        .Some(m) => m.token.clone(),
+        .None => "",
+    }
+}
+
+fn names_of(r: Room) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..r.seats.len() {
+        match r.seats[i] {
+            .Some(m) => out.push(m.name.clone()),
+            .None => out.push(bot_name(i)),
+        }
+    }
+    out
+}
+
+/// The first person still here runs the room.
+pub fn Room.host(r: Room, now: u64) -> Option<u64> {
+    for i in 0..r.seats.len() {
+        match r.seats[i] {
+            .Some(m) => {
+                if now - std.num.min(m.seen, now) < AWAY_MS { return .Some(i) }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..r.seats.len() {
+        if r.seats[i] is .Some(_) { return .Some(i) }
+    }
+    .None
+}
+
+fn view_json(r: Room, t: Table, events: [Event], seat: u64, snapshot: bool) -> str {
+    let seq = r.seq
+    let shown = events_json(events, t.state.np, seat)
+    let state = state_json(t, seat, names_of(r))
+    "{\"seq\":${seq},\"snapshot\":${snapshot},\"events\":${shown},\"state\":${state}}"
+}
+
+pub fn Room.record(mut r: Room, events: [Event], now: u64) {
+    r.seq = r.seq + 1
+    let .Some(t) = r.table else { return }
+    let table = t
+    let views: Vec<str> = []
+    for i in 0..r.seats.len() {
+        if r.seats[i] is .Some(_) {
+            views.push(view_json(r, table, events, i, false))
+        } else {
+            views.push("")
+        }
+    }
+    r.log.push(Frame { seq: r.seq, views: views })
+    if r.log.len() > KEPT {
+        let drop = r.log.len() - KEPT
+        let kept: Vec<Frame> = []
+        for i in drop..r.log.len() {
+            let frame = r.log[i].clone()
+            kept.push(move frame)
+        }
+        r.log = kept
+    }
+    r.moved = now
+    r.pause = MOVE_PAUSE_MS
+    for e in events {
+        if e is .Deal { .. } { r.pause = DEAL_PAUSE_MS }
+    }
+}
+
+/// Plays for a person who has gone quiet; `.None` while they are still here.
+fn away_move(r: Room, mut t: Table, turn: u64, waited: u64, now: u64) -> Option<Vec<Event>> needs { Js } {
+    let away = match r.seats[turn] {
+        .Some(m) => now - std.num.min(m.seen, now) > AWAY_MS,
+        .None => true,
+    }
+    if !away || waited < r.pause { return .None }
+    try { .Some(t.autoplay()?) } catch { Refused { .. } => .None }
+}
+
+/// Makes at most one move for whoever is not going to make it themselves.
+pub fn Room.advance(mut r: Room, now: u64) needs { Js } {
+    let waited = now - std.num.min(r.moved, now)
+    let .Some(current) = r.table else { return }
+    let t = current
+    if t.state.winner is .Some(_) { return }
+    let turn = t.state.turn
+    let person = t.humans[turn]
+    let result: Option<Vec<Event>> = .None
+    if t.uncalled is .Some(_) && waited < CATCH_PAUSE_MS {
+        if person { result = away_move(r, mut t, turn, waited, now) }
+    } else if t.bot_can_catch() || (!person && waited >= r.pause) {
+        result = try { .Some(t.step()?) } catch { Refused { .. } => .None }
+    } else if person {
+        result = away_move(r, mut t, turn, waited, now)
+    }
+    r.table = .Some(t)
+    if result is .Some(events) { r.record(events, now) }
+}
+
+pub fn Room.start(mut r: Room, seed: u64, now: u64) fails { Refused } {
+    if r.table is .Some(_) { fail Refused { why: "the game has already started" } }
+    let humans = [false; 4]
+    for i in 0..r.seats.len() {
+        if r.seats[i] is .Some(_) { humans[i] = true }
+    }
+    let (t, events) = Table.open(r.seats.len(), humans, r.level, r.target, seed)
+    r.table = .Some(t)
+    r.record(events, now)
+}
+
+pub fn Room.join(mut r: Room, raw: str, now: u64, token_seed: u64) -> str fails { Refused } {
+    if r.table is .Some(_) { fail Refused { why: "the game has already started" } }
+    let free: Option<u64> = .None
+    for i in 0..r.seats.len() {
+        if r.seats[i] is .None {
+            free = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = free else { fail Refused { why: "the room is full" } }
+    let name = clean_name(raw)
+    let plain = lower(name)
+    let taken = false
+    for i in 0..r.seats.len() {
+        match r.seats[i] {
+            .Some(m) => {
+                if lower(m.name) == plain { taken = true }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..4 {
+        if lower(bot_name(i)) == plain { taken = true }
+    }
+    if taken {
+        let suffix = at + 1
+        name.push(" ${suffix}")
+    }
+    let rng = Rng { state: token_seed }
+    let token = new_token(mut rng)
+    r.seats[at] = .Some(Member { name: name, token: token.clone(), seen: now })
+    token
+}
+
+/// The seat that holds `token`, marking them as present.
+pub fn Room.enter(mut r: Room, token: str, now: u64) -> u64 fails { Refused } {
+    for i in 0..r.seats.len() {
+        let mine = match r.seats[i] {
+            .Some(m) => m.token == token,
+            .None => false,
+        }
+        if mine {
+            match r.seats[i] {
+                .Some(m) => r.seats[i] = .Some(Member { name: m.name.clone(), token: m.token.clone(), seen: now }),
+                .None => {}
+            }
+            return i
+        }
+    }
+    fail Refused { why: "not in this room" }
+}
+
+pub fn Room.act(mut r: Room, seat: u64, action: str, card: str, color: str, now: u64) fails { Refused } {
+    let host = r.host(now)
+    let .Some(current) = r.table else { fail Refused { why: "the game has not started" } }
+    let t = current
+    if action == "next" {
+        // Somebody else may have dealt already.
+        if t.state.winner is .None { return }
+        if (host ?? MAXP) != seat { fail Refused { why: "only the host deals" } }
+    }
+    let events = if action == "draw" {
+        t.act(seat, .Draw)?
+    } else if action == "pass" {
+        t.act(seat, .Pass)?
+    } else if action == "call" {
+        t.call(seat)?
+    } else if action == "catch" {
+        t.catch_out(seat)?
+    } else if action == "color" {
+        let .Some(col) = parse_color(color) else { fail Refused { why: "unknown colour" } }
+        t.name_color(seat, col)?
+    } else if action == "play" {
+        let .Some(c) = parse_card(card) else { fail Refused { why: "unknown card" } }
+        let chosen = color_of(c)
+        if is_wild(c) {
+            let .Some(col) = parse_color(color) else { fail Refused { why: "pick a colour" } }
+            chosen = col
+        }
+        t.act(seat, .Play { card: c, color: chosen })?
+    } else if action == "next" {
+        t.next_round()?
+    } else {
+        fail Refused { why: "unknown action" }
+    }
+    r.table = .Some(t)
+    // Announcing the last card ahead of time changes nothing anyone can see yet.
+    if !(action == "call" && events.len() == 0) { r.record(events, now) }
+}
+
+pub fn Room.news(r: Room, seat: u64, since: u64, resume: bool, now: u64) -> str {
+    let host = r.host(now)
+    let members: Vec<str> = []
+    for i in 0..r.seats.len() {
+        match r.seats[i] {
+            .Some(m) => members.push(quote(m.name)),
+            .None => members.push("null"),
+        }
+    }
+    let frames: str = ""
+    match r.table {
+        .Some(current) => {
+            let t = current
+            let missed = false
+            if r.log.len() > 0 { missed = r.log[0].seq > std.num.min(since, std.u64.MAX - 1) + 1 }
+            if resume || missed {
+                let none: Vec<Event> = []
+                frames = view_json(r, t, none, seat, true)
+            } else {
+                for i in 0..r.log.len() {
+                    if r.log[i].seq > since {
+                        if frames.len() > 0 { frames.push(",") }
+                        frames.push(r.log[i].views[seat])
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let code = r.code.clone()
+    let is_host = (host ?? MAXP) == seat
+    let host_name: str = ""
+    if host is .Some(h) {
+        match r.seats[h] {
+            .Some(m) => host_name = m.name.clone(),
+            .None => {}
+        }
+    }
+    let host_text = quote(host_name)
+    let started = r.table is .Some(_)
+    let seq = r.seq
+    let out: str = "{\"code\":\"${code}\",\"seat\":${seat},\"host\":${is_host},\"host_name\":${host_text},"
+    out.push("\"started\":${started},\"members\":[")
+    for i in 0..members.len() {
+        if i > 0 { out.push(",") }
+        out.push(members[i])
+    }
+    out.push("],\"seq\":${seq},\"frames\":[")
+    out.push(frames)
+    out.push("]}")
+    out
+}
+
+/// Gives the chair to a bot. True when nobody is left.
+pub fn Room.leave(mut r: Room, seat: u64, now: u64) -> bool {
+    r.seats[seat] = .None
+    let empty = true
+    for i in 0..r.seats.len() {
+        if r.seats[i] is .Some(_) { empty = false }
+    }
+    if empty { return true }
+    if r.table is .Some(current) {
+        let t = current
+        t.make_bot(seat)
+        r.table = .Some(t)
+        let none: Vec<Event> = []
+        r.record(none, now)
+    }
+    false
+}

@@ -1,0 +1,170 @@
+namespace barva
+
+// JSON sent to the table UI. Everything is told from one viewer's chair: their seat is
+// numbered 0 and only their own cards are included.
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+pub fn move_json(m: Move) -> str {
+    match m {
+        .Draw => "\"action\":\"draw\"",
+        .Pass => "\"action\":\"pass\"",
+        .Play { card, color } => {
+            let name = card_name(card)
+            let letter = color_letter(color)
+            "\"action\":\"play\",\"card\":\"${name}\",\"color\":\"${letter}\""
+        }
+    }
+}
+
+fn brackets(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+pub fn cards_json(cards: [u64]) -> str {
+    let items: Vec<str> = []
+    for c in cards { items.push(quote(card_name(c))) }
+    brackets(items)
+}
+
+fn numbers(items: [u64]) -> str {
+    let out: Vec<str> = []
+    for x in items { out.push("${x}") }
+    brackets(out)
+}
+
+fn optional(v: Option<u64>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "null",
+    }
+}
+
+fn event_json(e: Event, np: u64, me: u64) -> str {
+    match e {
+        .Deal { dealer } => {
+            let who = (dealer + np - me) % np
+            "{\"type\":\"deal\",\"dealer\":${who}}"
+        }
+        .Play { p, card, color } => {
+            let who = (p + np - me) % np
+            let name = card_name(card)
+            let letter = color_letter(color)
+            "{\"type\":\"play\",\"p\":${who},\"card\":\"${name}\",\"color\":\"${letter}\"}"
+        }
+        .Draw { p, n, cards, penalty } => {
+            let who = (p + np - me) % np
+            let shown = if p == me { cards_json(cards) } else { "[]" }
+            "{\"type\":\"draw\",\"p\":${who},\"n\":${n},\"cards\":${shown},\"penalty\":${penalty}}"
+        }
+        .Pass { p } => {
+            let who = (p + np - me) % np
+            "{\"type\":\"pass\",\"p\":${who}}"
+        }
+        .Skip { p } => {
+            let who = (p + np - me) % np
+            "{\"type\":\"skip\",\"p\":${who}}"
+        }
+        .Reverse { dir } => "{\"type\":\"reverse\",\"dir\":${dir}}",
+        .Reshuffle => "{\"type\":\"reshuffle\"}",
+        .Call { p } => {
+            let who = (p + np - me) % np
+            "{\"type\":\"call\",\"p\":${who}}"
+        }
+        .Caught { p, by } => {
+            let who = (p + np - me) % np
+            let catcher = (by + np - me) % np
+            "{\"type\":\"caught\",\"p\":${who},\"by\":${catcher}}"
+        }
+        .Win { p, points } => {
+            let who = (p + np - me) % np
+            "{\"type\":\"win\",\"p\":${who},\"points\":${points}}"
+        }
+    }
+}
+
+pub fn events_json(events: [Event], np: u64, me: u64) -> str {
+    let out: Vec<str> = []
+    for e in events { out.push(event_json(e, np, me)) }
+    brackets(out)
+}
+
+/// `names` are by table seat; when empty the UI uses its own names for the bots.
+pub fn state_json(t: Table, me: u64, names: [str]) -> str {
+    let s = t.state
+    let np = s.np
+    let yours = s.turn == me && s.winner is .None && !t.choose_color
+    let legal: Vec<str> = []
+    if yours {
+        for m in s.legal_moves() {
+            let inner = move_json(m)
+            legal.push("{${inner}}")
+        }
+    }
+    let legal_text = brackets(legal)
+
+    let counts = [0u64; 4]
+    let scores = [0u64; 4]
+    let hands: Vec<str> = []
+    for i in 0..np {
+        let p = (me + i) % np
+        counts[i] = s.hands[p].n
+        scores[i] = t.scores[p]
+        hands.push(cards_json(s.hands[p].cards()))
+    }
+    let counts_text = numbers(counts[0..np])
+    let scores_text = numbers(scores[0..np])
+    // Hands are shown only when the round is over.
+    let reveal = if s.winner is .Some(_) { brackets(hands) } else { "null" }
+
+    let hand = cards_json(s.hands[me].cards())
+    let top = card_name(s.top)
+    let color = color_letter(s.color)
+    let turn = (s.turn + np - me) % np
+    let dir = s.dir
+    let drawn: str = "null"
+    if s.drawn is .Some(d) {
+        if s.turn == me { drawn = quote(card_name(d)) }
+    }
+    let winner: str = "null"
+    if s.winner is .Some(w) { winner = "${(w + np - me) % np}" }
+    let match_winner: str = "null"
+    if t.match_winner() is .Some(w) { match_winner = "${(w + np - me) % np}" }
+    let target = t.target
+    let round = t.round
+    let deck = s.deck.n
+    let discard = s.discard.n + 1
+    let uncalled = (t.uncalled ?? MAXP) == me
+    let catchable: str = "null"
+    if t.uncalled is .Some(p) {
+        if p != me { catchable = "${(p + np - me) % np}" }
+    }
+    let choose_color = t.choose_color && s.turn == me
+
+    let extra: str = ""
+    if names.len() > 0 {
+        let who: Vec<str> = []
+        let bots: Vec<str> = []
+        for i in 0..np {
+            let p = (me + i) % np
+            who.push(quote(names[p]))
+            let bot = !t.humans[p]
+            bots.push("${bot}")
+        }
+        let who_text = brackets(who)
+        let bots_text = brackets(bots)
+        extra = ",\"names\":${who_text},\"bots\":${bots_text}"
+    }
+    let out: str = "{\"players\":${np},\"counts\":${counts_text},\"scores\":${scores_text},\"hand\":${hand},"
+    out.push("\"top\":\"${top}\",\"color\":\"${color}\",\"turn\":${turn},\"dir\":${dir},\"drawn\":${drawn},")
+    out.push("\"legal\":${legal_text},\"winner\":${winner},\"match_winner\":${match_winner},\"target\":${target},")
+    out.push("\"round\":${round},\"deck\":${deck},\"discard\":${discard},\"uncalled\":${uncalled},")
+    out.push("\"catchable\":${catchable},\"choose_color\":${choose_color},\"reveal\":${reveal}${extra}}")
+    out
+}

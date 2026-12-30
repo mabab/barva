@@ -1,0 +1,203 @@
+namespace barva
+
+// Determinized Monte Carlo: sample hidden hands, try every candidate move on the same
+// sampled worlds (common random numbers), drop moves that are clearly worse.
+
+/// The browser's monotonic clock, in milliseconds.
+pub extern service Js { fn now_ms() -> u64 = "barva_now" }
+
+const NOISE: f64 = 0.05
+/// How much round points matter next to winning.
+const SCORE_WEIGHT: f64 = 0.3
+/// Heuristic tie-breaker added to each move's Monte Carlo value.
+const PRIOR_WEIGHT: f64 = 0.006
+
+@derive(Copy)
+pub struct Budget {
+    pub time_ms: u64
+    /// Upper bound on sampled worlds; 0 means no bound.
+    pub max_worlds: u64
+}
+
+/// A decision point as seen by the player to move.
+@derive(Copy)
+pub struct View {
+    /// Public state; only the mover's hand and the discard pile are meaningful cards.
+    pub state: State
+    pub sizes: [u64; 4]
+    pub knowledge: Knowledge
+    /// Cards the mover cannot see (other hands and the draw pile).
+    pub unseen: Pile
+}
+
+/// Strips everything the player to move may not see from a full state.
+pub fn View.of(full: State, knowledge: Knowledge) -> View {
+    let me = full.turn
+    let state = full
+    let sizes = [0u64; 4]
+    let seen = [0u64; 54]
+    for i in 0..full.deck.n {
+        let c = full.deck.at(i)
+        seen[c] = seen[c] + 1
+    }
+    for p in 0..full.np {
+        sizes[p] = full.hands[p].n
+        if p != me {
+            for c in 0..NCARD { seen[c] = seen[c] + full.hands[p].count(c) }
+            state.hands[p] = Hand.empty()
+        }
+    }
+    let unseen = Pile.empty()
+    for c in 0..NCARD {
+        for _ in 0..seen[c] { unseen.push(c) }
+    }
+    state.deck = Pile.empty()
+    View { state: state, sizes: sizes, knowledge: knowledge, unseen: unseen }
+}
+
+@derive(Copy)
+pub struct MoveStat {
+    pub mv: Move
+    pub value: f64
+    pub win_rate: f64
+    pub samples: u64
+}
+
+fn playout(start: State, me: u64, seed: Rng) -> (f64, bool) {
+    let s = start
+    let rng = seed
+    let steps: u64 = 0
+    while s.winner is .None {
+        let m = choose(s, mut rng, NOISE)
+        s.apply(m)
+        steps = steps + 1
+        if steps > 600 { s.finish_blocked() }
+    }
+    if (s.winner ?? MAXP) == me {
+        (1.0 + SCORE_WEIGHT * (std.num.min(s.score(), 500u64).to_f64() / 250.0), true)
+    } else {
+        (-SCORE_WEIGHT * (std.num.min(s.hands[me].points(), 250u64).to_f64() / 250.0), false)
+    }
+}
+
+/// Ranks the legal moves, best first.
+pub fn analyse(view: View, budget: Budget, seed: u64) -> Vec<MoveStat> needs { Js } {
+    let moves = view.state.legal_moves()
+    let me = view.state.turn
+    let k = moves.len()
+    let out: Vec<MoveStat> = []
+    if k == 0 { return out }
+
+    let winning: Option<u64> = .None
+    if view.state.hands[me].n == 1 {
+        for i in 0..k {
+            if moves[i] is .Play { .. } {
+                winning = .Some(i)
+                break
+            }
+        }
+    }
+    if k == 1 || winning is .Some(_) {
+        let i = winning ?? 0
+        out.push(MoveStat { mv: moves[i], value: 0.0, win_rate: 0.0, samples: 0 })
+        return out
+    }
+
+    let probe = view.state
+    for p in 0..probe.np {
+        if p != me {
+            probe.void[p] = view.knowledge.void_mask(p)
+            probe.hands[p].n = view.sizes[p]
+        }
+    }
+    let count = Count.of(probe)
+    let priors: Vec<f64> = []
+    for m in moves { priors.push(score_move(probe, m, count)) }
+
+    let start = Js.now_ms()
+    let rng = Rng { state: seed ^ 0xD1B54A32D192ED03u64 }
+    let n: Vec<u64> = std.Vec.filled(k, 0u64)
+    let sum: Vec<f64> = std.Vec.filled(k, 0.0)
+    let wins: Vec<u64> = std.Vec.filled(k, 0u64)
+    let vals: Vec<f64> = std.Vec.filled(k, 0.0)
+    let alive: Vec<u64> = []
+    for i in 0..k { alive.push(i) }
+    // Paired differences against the current leader decide eliminations.
+    let hist: Vec<f64> = []
+    let limit = if budget.max_worlds == 0 { std.u64.MAX } else { budget.max_worlds }
+    let worlds: u64 = 0
+    while worlds < limit {
+        if worlds % 16 == 0 && worlds > 0 && Js.now_ms() - start >= budget.time_ms { break }
+        let world = view.knowledge.sample(view.state, me, view.sizes, view.unseen, mut rng)
+        let play_seed = Rng { state: rng.next() }
+        for a in 0..alive.len() {
+            let i = alive[a]
+            let s = world
+            s.apply(moves[i])
+            let (v, won) = playout(s, me, play_seed)
+            vals[i] = v
+            n[i] = n[i] + 1
+            sum[i] = sum[i] + v
+            if won { wins[i] = wins[i] + 1 }
+        }
+        worlds = worlds + 1
+        for i in 0..k { hist.push(vals[i]) }
+        if worlds >= 200 && worlds % 100 == 0 && alive.len() > 1 {
+            let lead = alive[0]
+            for a in 1..alive.len() {
+                if sum[alive[a]] >= sum[lead] { lead = alive[a] }
+            }
+            let keep: Vec<u64> = []
+            let rows = worlds.to_f64()
+            for a in 0..alive.len() {
+                let i = alive[a]
+                if i == lead {
+                    keep.push(i)
+                    continue
+                }
+                let mean = 0.0
+                let square = 0.0
+                for row in 0..worlds {
+                    let d = hist[row * k + lead] - hist[row * k + i]
+                    mean = mean + d
+                    square = square + d * d
+                }
+                mean = mean / rows
+                let spread = std.f64.max(square / rows - mean * mean, 0.000000001)
+                if mean < 2.6 * (spread / rows).sqrt() { keep.push(i) }
+            }
+            alive = keep
+            if alive.len() == 1 { break }
+        }
+    }
+
+    let most: u64 = 0
+    for i in 0..k { most = std.num.max(most, n[i]) }
+    let keys: Vec<f64> = []
+    let order: Vec<u64> = []
+    for i in 0..k {
+        let value = if n[i] > 0 { sum[i] / n[i].to_f64() } else { 0.0 }
+        // Eliminated moves rank below the survivors.
+        let bonus = if n[i] * 2 >= most { 10.0 } else { 0.0 }
+        keys.push(value + PRIOR_WEIGHT * std.f64.clamp(priors[i], -20.0, 20.0) + bonus)
+        order.push(i)
+    }
+    // Stable insertion sort, best first.
+    for a in 1..k {
+        let b = a
+        while b > 0 && keys[order[b]] > keys[order[b - 1]] {
+            let x = order[b]
+            let y = order[b - 1]
+            order[b] = y
+            order[b - 1] = x
+            b = b - 1
+        }
+    }
+    for a in 0..k {
+        let i = order[a]
+        let value = if n[i] > 0 { sum[i] / n[i].to_f64() } else { 0.0 }
+        let rate = if n[i] > 0 { wins[i].to_f64() / n[i].to_f64() } else { 0.0 }
+        out.push(MoveStat { mv: moves[i], value: value, win_rate: rate, samples: n[i] })
+    }
+    out
+}

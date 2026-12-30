@@ -1,0 +1,368 @@
+namespace barva
+
+// One match at the table: any seat may be a person or a bot. Every change is reported
+// as a list of events the UI can animate, so the rules live only here.
+
+@derive(Copy, Eq)
+pub enum Level {
+    /// Plays the heuristic but slips often.
+    Easy
+    /// The tuned heuristic.
+    Medium
+    /// Monte Carlo search.
+    Hard
+}
+
+pub fn parse_level(s: str) -> Level {
+    if s == "easy" {
+        .Easy
+    } else if s == "medium" {
+        .Medium
+    } else {
+        .Hard
+    }
+}
+
+/// How likely a bot notices that you forgot to call your last card.
+fn catch_chance(level: Level) -> f64 {
+    match level {
+        .Easy => 0.35,
+        .Medium => 0.7,
+        .Hard => 1.0,
+    }
+}
+
+pub enum Event {
+    Deal { dealer: u64 }
+    Play { p: u64, card: u64, color: u64 }
+    /// `cards` is filled only for seats held by people; each viewer is sent only their own.
+    Draw { p: u64, n: u64, cards: Vec<u64>, penalty: bool }
+    Pass { p: u64 }
+    Skip { p: u64 }
+    Reverse { dir: i64 }
+    Reshuffle
+    Call { p: u64 }
+    Caught { p: u64, by: u64 }
+    Win { p: u64, points: u64 }
+}
+
+pub struct Refused { pub why: str }
+
+@derive(Copy)
+pub struct Table {
+    pub state: State
+    pub knowledge: Knowledge
+    pub level: Level
+    pub think_ms: u64
+    pub scores: [u64; 4]
+    /// Match ends when somebody reaches this; 0 plays single rounds.
+    pub target: u64
+    pub round: u64
+    pub dealer: u64
+    pub rng: Rng
+    /// Which seats are played by people.
+    pub humans: [bool; 4]
+    /// Who said "last card" for their coming play.
+    pub called: [bool; 4]
+    /// Somebody went down to one card without calling; others may still catch it.
+    pub uncalled: Option<u64>
+    /// The round opened on a wild and a person starts, so the colour is theirs to name.
+    pub choose_color: bool
+}
+
+pub fn Table.open(players: u64, humans: [bool; 4], level: Level, target: u64, seed: u64) -> (Table, Vec<Event>) {
+    let np = std.num.clamp(players, 2u64, 4u64)
+    let rng = Rng { state: seed }
+    let dealer = rng.below(np)
+    let t = Table {
+        state: State.empty(np, 0),
+        knowledge: Knowledge.empty(),
+        level: level,
+        think_ms: 450,
+        scores: [0u64; 4],
+        target: target,
+        round: 0,
+        dealer: dealer,
+        rng: rng,
+        humans: humans,
+        called: [false; 4],
+        uncalled: .None,
+        choose_color: false,
+    }
+    let ev = t.deal()
+    (t, ev)
+}
+
+pub fn Table.match_winner(t: Table) -> Option<u64> {
+    let .Some(w) = t.state.winner else { return .None }
+    if t.target == 0 { return .Some(w) }
+    let best: Option<u64> = .None
+    let top: u64 = 0
+    for p in 0..t.state.np {
+        if t.scores[p] >= t.target && t.scores[p] >= top {
+            best = .Some(p)
+            top = t.scores[p]
+        }
+    }
+    best
+}
+
+pub fn Table.deal(mut t: Table) -> Vec<Event> {
+    let np = t.state.np
+    let first = (t.dealer + 1) % np
+    let seed = t.rng.next()
+    t.state = State.deal(np, seed, first)
+    t.knowledge = Knowledge.empty()
+    t.called = [false; 4]
+    t.uncalled = .None
+    t.round = t.round + 1
+    let ev: Vec<Event> = []
+    ev.push(.Deal { dealer: t.dealer })
+    t.choose_color = t.state.top == WILD && t.humans[t.state.turn]
+    let r = rank_of(t.state.top)
+    if r == SKIP || r == DRAW2 {
+        ev.push(.Skip { p: first })
+    } else if r == REVERSE {
+        ev.push(.Reverse { dir: t.state.dir })
+    }
+    ev
+}
+
+/// Starts the next round (or a fresh match once it is over).
+pub fn Table.next_round(mut t: Table) -> Vec<Event> fails { Refused } {
+    if t.state.winner is .None { fail Refused { why: "the round is still going" } }
+    if t.match_winner() is .Some(_) && t.target != 0 {
+        t.scores = [0u64; 4]
+        t.round = 0
+    }
+    t.dealer = (t.dealer + 1) % t.state.np
+    t.deal()
+}
+
+/// The cards that entered hand `q` when `m` turned `before` into `after`.
+fn fresh_cards(before: State, after: State, q: u64, m: Move) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let played: Option<u64> = .None
+    if m is .Play { card, .. } {
+        if q == before.turn { played = .Some(card) }
+    }
+    for c in 0..NCARD {
+        let now = after.hands[q].count(c)
+        let had = before.hands[q].count(c)
+        if (played ?? NCARD) == c && had > 0 { had = had - 1 }
+        if now > had {
+            for _ in 0..(now - had) { out.push(c) }
+        }
+    }
+    out
+}
+
+/// Applies a legal move of the player to act and describes what happened.
+fn perform(mut t: Table, m: Move) -> Vec<Event> {
+    let before = t.state
+    let p = before.turn
+    t.state.apply(m)
+    let after = t.state
+    t.knowledge.observe(before, m, after)
+    let ev: Vec<Event> = []
+
+    // Cards that entered hands, and whether the pile had to be rebuilt for them.
+    let gained = [0u64; 4]
+    let total: u64 = 0
+    for q in 0..after.np {
+        let have = after.hands[q].n
+        if m is .Play { .. } {
+            if q == p { have = have + 1 }
+        }
+        if have > before.hands[q].n { gained[q] = have - before.hands[q].n }
+        total = total + gained[q]
+    }
+    let reshuffled = total > before.deck.n
+
+    match m {
+        .Play { card, color } => ev.push(.Play { p: p, card: card, color: color }),
+        .Pass => ev.push(.Pass { p: p }),
+        .Draw => {
+            // Nothing left anywhere to draw: the turn just moves on.
+            if total == 0 { ev.push(.Pass { p: p }) }
+        }
+    }
+    if reshuffled { ev.push(.Reshuffle) }
+    for q in 0..after.np {
+        if gained[q] > 0 {
+            let cards: Vec<u64> = []
+            if t.humans[q] { cards = fresh_cards(before, after, q, m) }
+            ev.push(.Draw { p: q, n: gained[q], cards: cards, penalty: q != p })
+        }
+    }
+    if m is .Play { card, .. } {
+        let r = rank_of(card)
+        if card == WILD4 || (card < WILD && (r == SKIP || r == DRAW2 || (r == REVERSE && after.np == 2))) {
+            ev.push(.Skip { p: before.next_of(p, 1) })
+        }
+        if card < WILD && r == REVERSE && after.np > 2 {
+            ev.push(.Reverse { dir: after.dir })
+        }
+        if after.winner is .None && after.hands[p].n == 1 {
+            if !t.humans[p] || t.called[p] {
+                ev.push(.Call { p: p })
+            } else {
+                t.uncalled = .Some(p)
+            }
+        }
+    }
+    if !(m is .Draw) { t.called[p] = false }
+    if after.winner is .Some(w) {
+        let points = after.score()
+        t.scores[w] = t.scores[w] + points
+        t.uncalled = .None
+        ev.push(.Win { p: w, points: points })
+    }
+    ev
+}
+
+/// A person says their last card is coming (or has just come) out.
+pub fn Table.call(mut t: Table, seat: u64) -> Vec<Event> fails { Refused } {
+    if t.state.winner is .Some(_) { fail Refused { why: "the round is over" } }
+    let ev: Vec<Event> = []
+    if (t.uncalled ?? MAXP) == seat {
+        t.uncalled = .None
+        ev.push(.Call { p: seat })
+        return ev
+    }
+    if t.state.turn == seat && t.state.hands[seat].n == 2 {
+        t.called[seat] = true
+        return ev
+    }
+    fail Refused { why: "nothing to call" }
+}
+
+/// Two cards for a forgotten call.
+fn penalise(mut t: Table, p: u64, by: u64) -> Vec<Event> {
+    let before = t.state
+    let reshuffled = before.deck.n < 2
+    t.state.give(p, 2)
+    let cards: Vec<u64> = []
+    for c in 0..NCARD {
+        for _ in 0..(t.state.hands[p].count(c) - before.hands[p].count(c)) { cards.push(c) }
+    }
+    let n = cards.len()
+    t.knowledge.on_cards_received(p, n)
+    let ev: Vec<Event> = []
+    ev.push(.Caught { p: p, by: by })
+    if reshuffled { ev.push(.Reshuffle) }
+    if !t.humans[p] { cards.clear() }
+    ev.push(.Draw { p: p, n: n, cards: cards, penalty: true })
+    ev
+}
+
+/// Seat `by` points out that somebody else forgot to call.
+pub fn Table.catch_out(mut t: Table, by: u64) -> Vec<Event> fails { Refused } {
+    let p = t.uncalled ?? MAXP
+    if p == MAXP || p == by || t.state.winner is .Some(_) { fail Refused { why: "nobody to catch" } }
+    t.uncalled = .None
+    penalise(mut t, p, by)
+}
+
+pub fn Table.name_color(mut t: Table, seat: u64, color: u64) -> Vec<Event> fails { Refused } {
+    if !t.choose_color || t.state.turn != seat || color > 3 { fail Refused { why: "no colour to name" } }
+    t.choose_color = false
+    t.state.color = color
+    let ev: Vec<Event> = []
+    ev
+}
+
+/// A move by the person in `seat`.
+pub fn Table.act(mut t: Table, seat: u64, m: Move) -> Vec<Event> fails { Refused } {
+    if t.state.turn != seat || t.state.winner is .Some(_) { fail Refused { why: "not your turn" } }
+    if t.choose_color { fail Refused { why: "name a colour first" } }
+    if !t.state.is_legal(m) { fail Refused { why: "illegal move" } }
+    // The next action closes the window in which a missed call could be punished.
+    t.uncalled = .None
+    perform(mut t, m)
+}
+
+/// The person in `seat` has left; a bot takes over the cards.
+pub fn Table.make_bot(mut t: Table, seat: u64) {
+    t.humans[seat] = false
+    if t.state.turn == seat { t.choose_color = false }
+}
+
+/// True while some bot could still notice a forgotten call.
+pub fn Table.bot_can_catch(t: Table) -> bool {
+    let .Some(p) = t.uncalled else { return false }
+    for q in 0..t.state.np {
+        if q != p && !t.humans[q] { return true }
+    }
+    false
+}
+
+fn bot_move(mut t: Table) -> Move needs { Js } {
+    let state = t.state
+    match t.level {
+        .Easy => {
+            let rng = t.rng
+            let m = choose(state, mut rng, 0.45)
+            t.rng = rng
+            m
+        }
+        .Medium => {
+            let rng = t.rng
+            let m = choose(state, mut rng, 0.0)
+            t.rng = rng
+            m
+        }
+        .Hard => {
+            let view = View.of(state, t.knowledge)
+            let ranked = analyse(view, Budget { time_ms: t.think_ms, max_worlds: 0 }, t.rng.next())
+            if ranked.len() > 0 {
+                ranked[0].mv
+            } else {
+                .Draw
+            }
+        }
+    }
+}
+
+/// A bot may catch a forgotten call, then the bot whose turn it is makes one move.
+pub fn Table.step(mut t: Table) -> Vec<Event> needs { Js } fails { Refused } {
+    if t.state.winner is .Some(_) { fail Refused { why: "the round is over" } }
+    if t.bot_can_catch() {
+        let p = t.uncalled ?? 0
+        t.uncalled = .None
+        if t.rng.unit() < catch_chance(t.level) {
+            let bots: Vec<u64> = []
+            for q in 0..t.state.np {
+                if q != p && !t.humans[q] { bots.push(q) }
+            }
+            let by = bots[t.rng.below(bots.len())]
+            return penalise(mut t, p, by)
+        }
+        // Nobody noticed, and it is a person's turn: the window simply closes.
+        if t.humans[t.state.turn] {
+            let none: Vec<Event> = []
+            return none
+        }
+    }
+    if t.humans[t.state.turn] { fail Refused { why: "it is your turn" } }
+    let m = bot_move(mut t)
+    perform(mut t, m)
+}
+
+/// Moves for a person who is away, so the others are not left waiting.
+pub fn Table.autoplay(mut t: Table) -> Vec<Event> needs { Js } fails { Refused } {
+    if t.state.winner is .Some(_) { fail Refused { why: "the round is over" } }
+    t.choose_color = false
+    t.uncalled = .None
+    let m = bot_move(mut t)
+    let p = t.state.turn
+    t.called[p] = true
+    perform(mut t, m)
+}
+
+/// What the engine would do in the human's place, with the alternatives.
+pub fn Table.hint(mut t: Table, budget: Budget) -> Vec<MoveStat> needs { Js } fails { Refused } {
+    if t.state.turn != 0 || t.state.winner is .Some(_) { fail Refused { why: "not your turn" } }
+    let view = View.of(t.state, t.knowledge)
+    analyse(view, budget, t.rng.next())
+}

@@ -1,0 +1,68 @@
+namespace barva
+
+// Card ids: `color * 13 + rank` for the 52 coloured faces, then WILD and WILD4.
+// Colours are R=0, Y=1, G=2, B=3. Ranks 0-9 are numbers, then SKIP, REVERSE, DRAW2.
+
+pub const NCARD: u64 = 54
+pub const DECK: u64 = 108
+pub const WILD: u64 = 52
+pub const WILD4: u64 = 53
+pub const NOCOLOR: u64 = 4
+pub const SKIP: u64 = 10
+pub const REVERSE: u64 = 11
+pub const DRAW2: u64 = 12
+
+pub fn color_of(c: u64) -> u64 { if c >= WILD { NOCOLOR } else { c / 13 } }
+
+/// Rank of a coloured card; wilds get ranks 13 and 14 so they never match by rank.
+pub fn rank_of(c: u64) -> u64 { if c >= WILD { 13 + (c - WILD) } else { c % 13 } }
+
+pub fn is_wild(c: u64) -> bool { c >= WILD }
+
+pub fn points_of(c: u64) -> u64 {
+    if c >= WILD { 50 } else if c % 13 >= SKIP { 20 } else { c % 13 }
+}
+
+pub fn copies_of(c: u64) -> u64 {
+    if c >= WILD { 4 } else if c % 13 == 0 { 1 } else { 2 }
+}
+
+pub fn color_letter(col: u64) -> str {
+    match col {
+        0 => "R",
+        1 => "Y",
+        2 => "G",
+        3 => "B",
+        _ => "-",
+    }
+}
+
+pub fn parse_color(s: str) -> Option<u64> {
+    for col in 0..4 {
+        if color_letter(col) == s { return .Some(col) }
+    }
+    .None
+}
+
+pub fn card_name(c: u64) -> str {
+    if c == WILD { return "W" }
+    if c == WILD4 { return "W+4" }
+    let col = color_letter(c / 13)
+    let r = c % 13
+    if r == SKIP {
+        "${col}S"
+    } else if r == REVERSE {
+        "${col}V"
+    } else if r == DRAW2 {
+        "${col}+2"
+    } else {
+        "${col}${r}"
+    }
+}
+
+pub fn parse_card(s: str) -> Option<u64> {
+    for c in 0..NCARD {
+        if card_name(c) == s { return .Some(c) }
+    }
+    .None
+}

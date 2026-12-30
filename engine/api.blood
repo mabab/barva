@@ -1,0 +1,212 @@
+namespace barva
+
+// The only doors into the module. The page sends one JSON request and reads one JSON answer;
+// the answers have the shapes the table UI has always used.
+
+pub struct App {
+    solo: Option<Table>
+    game: u64
+    room: Option<Room>
+}
+
+@derive(Copy)
+struct Call {
+    now: u64
+    /// Independent random numbers from the browser.
+    seed: u64
+    secret: u64
+    /// The request came from another player's browser.
+    remote: bool
+}
+
+@export("barva_new")
+pub fn create_app() -> u64 {
+    match std.hot.try_box_new(App { solo: .None, game: 0, room: .None }) {
+        .Ok(id) => id,
+        .Err(_) => 0,
+    }
+}
+
+/// Answers `req` into `out` and returns the answer's length, or 0 when it does not fit.
+@export("barva_call")
+pub fn handle_call(id: u64, now: u64, seed: u64, secret: u64, remote: u32, req: [u8], mut out: [u8]) -> u32 {
+    let call = Call { now: now, seed: seed, secret: secret, remote: remote != 0 }
+    let text: str = "{\"error\":\"the game is not running\"}"
+    provide { Js } {
+        let answered = std.hot.try_with_box_mut(id) { (mut app: App) -> str =>
+            try {
+                route(mut app, call, req)?
+            } catch {
+                Refused { why } => "{\"error\":\"${why}\"}",
+                std.json.Bad { .. } => "{\"error\":\"bad request\"}",
+            }
+        }
+        if answered is .Some(a) { text = a.clone() }
+    }
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > out.len() { return 0 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}
+
+fn route(mut app: App, call: Call, req: [u8]) -> str needs { Js } fails { Refused, std.json.Bad } {
+    let body = std.json.Cursor.new(req)
+    let path = body.opt_str("path")? ?? ""
+    // Another player may only do what a guest at the table does.
+    if call.remote && !(path == "room/join" || path == "room/poll" || path == "room/start" || path == "room/act" || path == "room/leave") {
+        fail Refused { why: "unknown endpoint" }
+    }
+    if path.starts_with("room/") {
+        route_room(mut app, call, path, body)?
+    } else {
+        route_solo(mut app, call, path, body)?
+    }
+}
+
+/// A number from the request, or `fallback`; never negative, never past `most`.
+fn number(body: std.json.Cursor, key: str, fallback: u64, most: u64) -> u64 fails { std.json.Bad } {
+    let v = body.opt_f64(key)? ?? fallback.to_f64()
+    if !std.f64.is_finite(v) { return fallback }
+    std.f64.clamp(v, 0.0, most.to_f64()).to_u64()
+}
+
+fn text_of(body: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    body.opt_str(key)? ?? ""
+}
+
+fn reply(game: u64, t: Table, events: [Event]) -> str {
+    let shown = events_json(events, t.state.np, 0)
+    let state = state_json(t, 0, [])
+    "{\"game\":${game},\"events\":${shown},\"state\":${state}}"
+}
+
+fn thousandths(x: f64) -> str {
+    let k = (x * 1000.0 + 0.5).to_u64()
+    let whole = k / 1000
+    let part = k % 1000
+    let pad = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${whole}.${pad}${part}"
+}
+
+fn route_solo(mut app: App, call: Call, path: str, body: std.json.Cursor) -> str needs { Js } fails { Refused, std.json.Bad } {
+    if path == "new" {
+        let players = number(body, "players", 4, 4)?
+        let target = number(body, "target", 500, 10000)?
+        let seed = if body.opt_f64("seed")? is .Some(_) { number(body, "seed", 0, std.u64.MAX)? } else { call.seed }
+        let humans = [false; 4]
+        humans[0] = true
+        let (t, events) = Table.open(players, humans, parse_level(text_of(body, "level")?), target, seed)
+        app.game = app.game + 1
+        app.solo = .Some(t)
+        return reply(app.game, t, events)
+    }
+    let .Some(current) = app.solo else { fail Refused { why: "unknown game" } }
+    if number(body, "game", 0, std.u64.MAX)? != app.game { fail Refused { why: "unknown game" } }
+    let t = current
+    let none: Vec<Event> = []
+    if path == "hint" {
+        // `worlds` caps the sample count, which makes the answer repeatable.
+        let worlds = number(body, "worlds", 0, 1000000)?
+        let time = if worlds == 0 { 700u64 } else { std.u64.MAX }
+        let stats = t.hint(Budget { time_ms: time, max_worlds: worlds })?
+        app.solo = .Some(t)
+        let out: str = "{\"moves\":["
+        for i in 0..std.num.min(stats.len(), 6u64) {
+            if i > 0 { out.push(",") }
+            let inner = move_json(stats[i].mv)
+            let win = thousandths(stats[i].win_rate)
+            let samples = stats[i].samples
+            out.push("{${inner},\"win\":${win},\"samples\":${samples}}")
+        }
+        out.push("]}")
+        return out
+    }
+    let events = if path == "state" {
+        none
+    } else if path == "step" {
+        t.step()?
+    } else if path == "next" {
+        t.next_round()?
+    } else if path == "act" {
+        let action = text_of(body, "action")?
+        if action == "draw" {
+            t.act(0, .Draw)?
+        } else if action == "pass" {
+            t.act(0, .Pass)?
+        } else if action == "call" {
+            t.call(0)?
+        } else if action == "color" {
+            let .Some(col) = parse_color(text_of(body, "color")?) else { fail Refused { why: "unknown colour" } }
+            t.name_color(0, col)?
+        } else if action == "play" {
+            let .Some(c) = parse_card(text_of(body, "card")?) else { fail Refused { why: "unknown card" } }
+            let chosen = color_of(c)
+            if is_wild(c) {
+                let .Some(col) = parse_color(text_of(body, "color")?) else { fail Refused { why: "pick a colour" } }
+                chosen = col
+            }
+            t.act(0, .Play { card: c, color: chosen })?
+        } else {
+            fail Refused { why: "unknown action" }
+        }
+    } else {
+        fail Refused { why: "unknown endpoint" }
+    }
+    app.solo = .Some(t)
+    reply(app.game, t, events)
+}
+
+fn route_room(mut app: App, call: Call, path: str, body: std.json.Cursor) -> str needs { Js } fails { Refused, std.json.Bad } {
+    if path == "room/create" {
+        let size = number(body, "players", 4, 4)?
+        let target = number(body, "target", 200, 10000)?
+        let level = parse_level(text_of(body, "level")?)
+        let room = Room.create(size, level, target, text_of(body, "name")?, call.now, call.seed, call.secret)
+        let code = room.code.clone()
+        let token = room.token_of(0)
+        app.room = .Some(move room)
+        return "{\"code\":\"${code}\",\"token\":\"${token}\"}"
+    }
+    let .Some(taken) = std.mem.replace(mut app.room, .None) else { fail Refused { why: "unknown room" } }
+    let room = taken
+    let keep = true
+    let answer = try { in_room(mut room, call, path, body, mut keep)? }
+    if keep { app.room = .Some(move room) }
+    match move answer {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+fn in_room(mut room: Room, call: Call, path: str, body: std.json.Cursor, mut keep: bool) -> str needs { Js } fails { Refused } {
+    let now = call.now
+    let code = try { text_of(body, "code")? } catch { std.json.Bad { .. } => "" }
+    if code != room.code { fail Refused { why: "unknown room" } }
+    if path == "room/join" {
+        let name = try { text_of(body, "name")? } catch { std.json.Bad { .. } => "" }
+        let token = room.join(name, now, call.secret)?
+        return "{\"code\":\"${code}\",\"token\":\"${token}\"}"
+    }
+    let token = try { text_of(body, "token")? } catch { std.json.Bad { .. } => "" }
+    let seat = room.enter(token, now)?
+    if path == "room/poll" {
+        room.advance(now)
+        let since = try { number(body, "since", 0, std.u64.MAX)? } catch { std.json.Bad { .. } => 0 }
+        let resume = try { body.opt_bool("resume")? ?? false } catch { std.json.Bad { .. } => false }
+        return room.news(seat, since, resume, now)
+    }
+    if path == "room/start" {
+        if (room.host(now) ?? MAXP) != seat { fail Refused { why: "only the host starts" } }
+        room.start(call.seed, now)?
+    } else if path == "room/act" {
+        let action = try { text_of(body, "action")? } catch { std.json.Bad { .. } => "" }
+        let card = try { text_of(body, "card")? } catch { std.json.Bad { .. } => "" }
+        let color = try { text_of(body, "color")? } catch { std.json.Bad { .. } => "" }
+        room.act(seat, action, card, color, now)?
+    } else if path == "room/leave" {
+        if room.leave(seat, now) { keep = false }
+    } else {
+        fail Refused { why: "unknown endpoint" }
+    }
+    "{\"ok\":true}"
+}

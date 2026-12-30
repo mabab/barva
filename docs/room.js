@@ -1,4 +1,4 @@
-// The connection to a multiplayer room: asks the server for news twice a second and keeps
+// The connection to a multiplayer room: asks its host for news twice a second and keeps
 // the frames in order until the table has shown them. It runs apart from the animation
 // clock, so a hidden tab still counts as present.
 
@@ -6,14 +6,14 @@ const PAUSE = 500;
 const SEAT = 'barva.seat';
 
 export class RoomLink {
-  constructor(api, { code, token }, { onNews, onGone, onTrouble }, resume = false) {
+  constructor(api, { code, token, hosted }, { onNews, onGone, onTrouble }, resume = false) {
     Object.assign(this, { api, code, token, onNews, onGone, onTrouble, resume });
     this.since = 0;
     this.frames = [];
     this.open = true;
     this.draining = false;
     this.failing = false;
-    remember({ code, token });
+    remember({ code, token, hosted });
     this.loop();
   }
 

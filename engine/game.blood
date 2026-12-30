@@ -1,0 +1,340 @@
+namespace barva
+
+pub const MAXP: u64 = 4
+
+@derive(Copy)
+pub struct Hand {
+    pub cnt: [u8; 54]
+    pub n: u64
+    pub by_color: [u64; 5]
+}
+
+pub fn Hand.empty() -> Hand {
+    Hand { cnt: [0u8; 54], n: 0, by_color: [0u64; 5] }
+}
+
+pub fn Hand.count(h: Hand, c: u64) -> u64 { h.cnt[c].to_u64() }
+
+pub fn Hand.add(mut h: Hand, c: u64) {
+    h.cnt[c] = h.cnt[c] + 1
+    h.n = h.n + 1
+    let col = color_of(c)
+    h.by_color[col] = h.by_color[col] + 1
+}
+
+pub fn Hand.remove(mut h: Hand, c: u64) {
+    h.cnt[c] = h.cnt[c] - 1
+    h.n = h.n - 1
+    let col = color_of(c)
+    h.by_color[col] = h.by_color[col] - 1
+}
+
+pub fn Hand.points(h: Hand) -> u64 {
+    let sum: u64 = 0
+    for c in 0..NCARD { sum = sum + h.count(c) * points_of(c) }
+    sum
+}
+
+pub fn Hand.cards(h: Hand) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..NCARD {
+        for _ in 0..h.count(c) { out.push(c) }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Pile {
+    pub c: [u8; 108]
+    pub n: u64
+}
+
+pub fn Pile.empty() -> Pile { Pile { c: [0u8; 108], n: 0 } }
+
+pub fn Pile.at(p: Pile, i: u64) -> u64 { p.c[i].to_u64() }
+
+pub fn Pile.push(mut p: Pile, card: u64) {
+    if p.n < DECK {
+        p.c[p.n] = card.to_u8()
+        p.n = p.n + 1
+    }
+}
+
+pub fn Pile.pop(mut p: Pile) -> Option<u64> {
+    if p.n == 0 { return .None }
+    p.n = p.n - 1
+    .Some(p.at(p.n))
+}
+
+pub fn Pile.swap(mut p: Pile, i: u64, j: u64) {
+    let a = p.c[i]
+    let b = p.c[j]
+    p.c[i] = b
+    p.c[j] = a
+}
+
+pub fn Pile.shuffle(mut p: Pile, mut rng: Rng) {
+    let i = p.n
+    while i > 1 {
+        i = i - 1
+        let j = rng.below(i + 1)
+        p.swap(i, j)
+    }
+}
+
+/// `color` is the colour in force afterwards (the chosen one for wilds).
+@derive(Copy, Eq)
+pub enum Move {
+    Play { card: u64, color: u64 }
+    Draw
+    /// Keep the card just drawn.
+    Pass
+}
+
+@derive(Copy)
+pub struct State {
+    pub np: u64
+    pub hands: [Hand; 4]
+    pub deck: Pile
+    /// Discarded cards under the top card.
+    pub discard: Pile
+    pub top: u64
+    pub color: u64
+    pub turn: u64
+    pub dir: i64
+    /// Set while the current player decides what to do with a drawn card.
+    pub drawn: Option<u64>
+    pub winner: Option<u64>
+    /// Public hint per player: bit `c` set when they drew instead of following colour `c`.
+    pub void: [u64; 4]
+    pub stalls: u64
+    pub rng: Rng
+}
+
+pub fn State.empty(np: u64, seed: u64) -> State {
+    State {
+        np: np,
+        hands: [Hand.empty(); 4],
+        deck: Pile.empty(),
+        discard: Pile.empty(),
+        top: 0,
+        color: 0,
+        turn: 0,
+        dir: 1,
+        drawn: .None,
+        winner: .None,
+        void: [0u64; 4],
+        stalls: 0,
+        rng: Rng { state: seed },
+    }
+}
+
+/// Deals a new round; `first` is the player left of the dealer.
+pub fn State.deal(np: u64, seed: u64, first: u64) -> State {
+    let s = State.empty(np, seed)
+    for c in 0..NCARD {
+        for _ in 0..copies_of(c) { s.deck.push(c) }
+    }
+    let rng = s.rng
+    s.deck.shuffle(mut rng)
+    for _ in 0..7 {
+        for p in 0..np {
+            let c = s.deck.pop() ?? 0
+            s.hands[p].add(c)
+        }
+    }
+    let top = s.deck.pop() ?? 0
+    while top == WILD4 {
+        let at = rng.below(s.deck.n)
+        let other = s.deck.at(at)
+        s.deck.c[at] = top.to_u8()
+        top = other
+    }
+    s.rng = rng
+    s.top = top
+    s.turn = first % np
+    if top == WILD {
+        let turn = s.turn
+        let best: u64 = 0
+        for c in 0..4 {
+            if s.hands[turn].by_color[c] >= s.hands[turn].by_color[best] { best = c }
+        }
+        s.color = best
+    } else {
+        s.color = color_of(top)
+        let r = rank_of(top)
+        if r == SKIP {
+            s.turn = s.next_of(s.turn, 1)
+        } else if r == REVERSE {
+            s.dir = -1
+            // The dealer (player before `first`) starts.
+            s.turn = (first + np - 1) % np
+        } else if r == DRAW2 {
+            let p = s.turn
+            s.give(p, 2)
+            s.turn = s.next_of(p, 1)
+        }
+    }
+    s
+}
+
+pub fn State.next_of(s: State, p: u64, steps: u64) -> u64 {
+    if s.dir > 0 {
+        (p + steps) % s.np
+    } else {
+        (p + s.np - steps % s.np) % s.np
+    }
+}
+
+pub fn State.matches(s: State, c: u64) -> bool {
+    if c >= WILD {
+        true
+    } else {
+        c / 13 == s.color || (s.top < WILD && c % 13 == s.top % 13)
+    }
+}
+
+/// Wild Draw Four is legal only with no card of the current colour.
+pub fn State.playable(s: State, p: u64, c: u64) -> bool {
+    if c == WILD4 && s.hands[p].by_color[s.color] > 0 { return false }
+    s.matches(c)
+}
+
+fn push_plays(mut out: Vec<Move>, c: u64) {
+    if is_wild(c) {
+        for col in 0..4 { out.push(.Play { card: c, color: col }) }
+    } else {
+        out.push(.Play { card: c, color: color_of(c) })
+    }
+}
+
+pub fn State.legal_moves(s: State) -> Vec<Move> {
+    let out: Vec<Move> = []
+    if s.winner is .Some(_) { return out }
+    let p = s.turn
+    if s.drawn is .Some(d) {
+        if s.playable(p, d) { push_plays(mut out, d) }
+        out.push(.Pass)
+        return out
+    }
+    for c in 0..NCARD {
+        if s.hands[p].count(c) > 0 && s.playable(p, c) { push_plays(mut out, c) }
+    }
+    out.push(.Draw)
+    out
+}
+
+pub fn State.is_legal(s: State, m: Move) -> bool {
+    let moves = s.legal_moves()
+    for x in moves {
+        if x == m { return true }
+    }
+    false
+}
+
+fn reshuffle(mut s: State) {
+    let old = s.deck
+    s.deck = s.discard
+    s.discard = old
+    s.discard.n = 0
+    let rng = s.rng
+    s.deck.shuffle(mut rng)
+    s.rng = rng
+}
+
+fn draw_one(mut s: State) -> Option<u64> {
+    if s.deck.n == 0 { reshuffle(mut s) }
+    s.deck.pop()
+}
+
+/// Makes a player draw `k` cards outside their turn.
+pub fn State.give(mut s: State, p: u64, k: u64) {
+    for _ in 0..k {
+        let .Some(c) = draw_one(mut s) else { break }
+        s.hands[p].add(c)
+    }
+    s.void[p] = 0
+}
+
+pub fn State.apply(mut s: State, m: Move) {
+    let p = s.turn
+    match m {
+        .Draw => {
+            if s.hands[p].by_color[s.color] == 0 {
+                s.void[p] = s.void[p] | (1u64 << s.color)
+            }
+            match draw_one(mut s) {
+                .Some(c) => {
+                    s.stalls = 0
+                    s.hands[p].add(c)
+                    if s.playable(p, c) {
+                        s.drawn = .Some(c)
+                    } else {
+                        s.turn = s.next_of(p, 1)
+                    }
+                }
+                .None => {
+                    s.stalls = s.stalls + 1
+                    s.turn = s.next_of(p, 1)
+                    if s.stalls >= s.np * 2 { s.finish_blocked() }
+                }
+            }
+        }
+        .Pass => {
+            s.drawn = .None
+            s.turn = s.next_of(p, 1)
+        }
+        .Play { card, color } => {
+            s.stalls = 0
+            s.drawn = .None
+            s.hands[p].remove(card)
+            s.discard.push(s.top)
+            s.top = card
+            s.color = color
+            let step: u64 = 1
+            if card == WILD4 {
+                let q = s.next_of(p, 1)
+                s.give(q, 4)
+                step = 2
+            } else if card < WILD {
+                let r = card % 13
+                if r == SKIP {
+                    step = 2
+                } else if r == REVERSE {
+                    s.dir = -s.dir
+                    if s.np == 2 { step = 2 }
+                } else if r == DRAW2 {
+                    let q = s.next_of(p, 1)
+                    s.give(q, 2)
+                    step = 2
+                }
+            }
+            if s.hands[p].n == 0 { s.winner = .Some(p) }
+            s.turn = s.next_of(p, step)
+        }
+    }
+}
+
+/// Nobody can move and nothing is left to draw: the cheapest hand takes the round.
+pub fn State.finish_blocked(mut s: State) {
+    let best: u64 = 0
+    let best_points = s.hands[0].points()
+    for p in 1..s.np {
+        let pts = s.hands[p].points()
+        if pts < best_points || (pts == best_points && s.hands[p].n < s.hands[best].n) {
+            best = p
+            best_points = pts
+        }
+    }
+    s.winner = .Some(best)
+}
+
+/// Round score for the winner: the value of all other hands.
+pub fn State.score(s: State) -> u64 {
+    let .Some(w) = s.winner else { return 0 }
+    let sum: u64 = 0
+    for p in 0..s.np {
+        if p != w { sum = sum + s.hands[p].points() }
+    }
+    sum
+}

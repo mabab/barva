@@ -1,0 +1,153 @@
+namespace barva
+
+// What one player knows: their own view of the table plus inferences about hidden hands.
+
+const UNKNOWN: u64 = 65535
+
+@derive(Copy)
+pub struct Seen {
+    /// `fresh[c] = k`: the player could not follow colour c, and drew k cards since.
+    /// Only those k cards can be of colour c.
+    pub fresh: [u64; 4]
+    /// Colour the player last picked with a wild; they probably hold some.
+    pub likes: Option<u64>
+}
+
+@derive(Copy)
+pub struct Knowledge { pub seen: [Seen; 4] }
+
+pub fn Knowledge.empty() -> Knowledge {
+    Knowledge { seen: [Seen { fresh: [UNKNOWN; 4], likes: .None }; 4] }
+}
+
+/// The player drew on their own turn while `color` was in force.
+pub fn Knowledge.on_turn_draw(mut k: Knowledge, p: u64, color: u64) {
+    if color < 4 { k.seen[p].fresh[color] = 0 }
+    k.on_cards_received(p, 1)
+}
+
+pub fn Knowledge.on_cards_received(mut k: Knowledge, p: u64, count: u64) {
+    for c in 0..4 {
+        let f = k.seen[p].fresh[c]
+        if f != UNKNOWN { k.seen[p].fresh[c] = std.num.min(f + count, UNKNOWN) }
+    }
+}
+
+/// `left` is the hand size after the play.
+pub fn Knowledge.on_play(mut k: Knowledge, p: u64, card: u64, chosen: u64, left: u64) {
+    for c in 0..4 {
+        let f = k.seen[p].fresh[c]
+        if f == UNKNOWN { continue }
+        if color_of(card) == c {
+            if f == 0 {
+                f = UNKNOWN
+            } else {
+                f = f - 1
+            }
+        }
+        if f != UNKNOWN { f = std.num.min(f, left) }
+        k.seen[p].fresh[c] = f
+    }
+    if is_wild(card) {
+        if chosen < 4 {
+            k.seen[p].likes = .Some(chosen)
+        } else {
+            k.seen[p].likes = .None
+        }
+    } else if k.seen[p].likes is .Some(l) {
+        if l == color_of(card) { k.seen[p].likes = .None }
+    }
+}
+
+/// Updates the public inferences after `m` turned `before` into `after`.
+pub fn Knowledge.observe(mut k: Knowledge, before: State, m: Move, after: State) {
+    let p = before.turn
+    match m {
+        .Draw => k.on_turn_draw(p, before.color),
+        .Play { card, color } => k.on_play(p, card, color, after.hands[p].n),
+        .Pass => {},
+    }
+    for q in 0..before.np {
+        if q != p && after.hands[q].n > before.hands[q].n {
+            k.on_cards_received(q, after.hands[q].n - before.hands[q].n)
+        }
+    }
+}
+
+pub fn Knowledge.void_mask(k: Knowledge, p: u64) -> u64 {
+    let m: u64 = 0
+    for c in 0..4 {
+        if k.seen[p].fresh[c] == 0 { m = m | (1u64 << c) }
+    }
+    m
+}
+
+/// Builds a full state consistent with what `me` knows. `view` holds `me`'s real
+/// hand, the public piles and the hand sizes of the others in `sizes`.
+pub fn Knowledge.sample(k: Knowledge, view: State, me: u64, sizes: [u64; 4], unseen: Pile, mut rng: Rng) -> State {
+    let s = view
+    s.rng = Rng { state: rng.next() }
+    let pool = unseen
+    let n = unseen.n
+    pool.shuffle(mut rng)
+    for d in 1..s.np {
+        let p = (me + d) % s.np
+        s.hands[p] = Hand.empty()
+        s.void[p] = k.void_mask(p)
+        let seen = k.seen[p]
+        let size = sizes[p]
+        let likes: Option<u64> = .None
+        if seen.likes is .Some(l) {
+            if rng.unit() < 0.75 { likes = .Some(l) }
+        }
+        // Oldest slots first: they carry the most restrictions.
+        let slot = size
+        while slot > 0 {
+            slot = slot - 1
+            if n == 0 { break }
+            let forbidden: u64 = 0
+            for c in 0..4 {
+                if seen.fresh[c] != UNKNOWN && slot >= seen.fresh[c] && rng.unit() < 0.97 {
+                    forbidden = forbidden | (1u64 << c)
+                }
+            }
+            let pick: Option<u64> = .None
+            if likes is .Some(l) {
+                if (forbidden >> l) & 1 == 0 {
+                    let i = n
+                    while i > 0 {
+                        i = i - 1
+                        if color_of(pool.at(i)) == l {
+                            pick = .Some(i)
+                            break
+                        }
+                    }
+                    likes = .None
+                }
+            }
+            if pick is .None {
+                // Holding a wild after drawing is unlikely but not impossible.
+                let avoid_wild = false
+                if forbidden != 0 { avoid_wild = rng.unit() < 0.6 }
+                let i = n
+                while i > 0 {
+                    i = i - 1
+                    let card = pool.at(i)
+                    let fits = color_of(card) >= 4 || (forbidden >> color_of(card)) & 1 == 0
+                    if fits && !(avoid_wild && is_wild(card)) {
+                        pick = .Some(i)
+                        break
+                    }
+                }
+            }
+            let i = pick ?? (n - 1)
+            s.hands[p].add(pool.at(i))
+            n = n - 1
+            pool.c[i] = pool.c[n]
+        }
+    }
+    pool.n = n
+    pool.shuffle(mut rng)
+    s.deck = pool
+    s
+}
