@@ -67,11 +67,13 @@ export class RoomLink {
 }
 
 // Kept per tab, so a reload returns to the same chair and a second tab is a second player.
+// A sandboxed page has no sessionStorage; `window.name` lasts through a reload too, and unlike
+// the address it is never handed to anybody else.
 function remember(seat) {
   try {
     sessionStorage.setItem(SEAT, JSON.stringify(seat));
   } catch {
-    keepInAddress(seat);
+    window.name = JSON.stringify({ [SEAT]: seat });
   }
 }
 
@@ -79,11 +81,11 @@ export function remembered() {
   try {
     return JSON.parse(sessionStorage.getItem(SEAT) ?? 'null');
   } catch {
-    // Only a reload gets the chair back: an address copied to a friend opens as an invitation.
-    const reloaded = performance.getEntriesByType('navigation')[0]?.type !== 'navigate';
-    const kept = new URLSearchParams(location.hash.slice(1));
-    if (!reloaded || !kept.has('seat')) return null;
-    return { code: kept.get('room'), token: kept.get('seat'), hosted: kept.has('host') };
+    try {
+      return JSON.parse(window.name)?.[SEAT] ?? null;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -91,20 +93,6 @@ export function forget() {
   try {
     sessionStorage.removeItem(SEAT);
   } catch {
-    keepInAddress(null);
+    window.name = '';
   }
-}
-
-// A sandboxed page has no storage at all, so the seat rides in the address after '#'.
-function keepInAddress(seat) {
-  const url = new URL(location.href);
-  const kept = new URLSearchParams(url.hash.slice(1));
-  kept.delete('seat');
-  kept.delete('host');
-  if (seat) {
-    kept.set('seat', seat.token);
-    if (seat.hosted) kept.set('host', '1');
-  }
-  url.hash = kept.toString();
-  history.replaceState(null, '', url);
 }

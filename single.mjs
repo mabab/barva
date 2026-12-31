@@ -42,6 +42,8 @@ const csp = [
   "style-src 'unsafe-inline'",
   'img-src data: blob:',
   'connect-src wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884',
+  "base-uri 'none'",
+  "form-action 'none'",
 ].join('; ');
 
 let page = read('index.html');
