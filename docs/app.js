@@ -1387,14 +1387,10 @@ function wire() {
   $('btn-copy').onclick = async () => {
     const field = $('invite');
     field.select();
-    try {
-      // Plain http on a local network has no clipboard API.
-      if (navigator.clipboard) await navigator.clipboard.writeText(field.value);
-      else document.execCommand('copy');
-      $('btn-copy').textContent = 'Скопійовано';
-    } catch {
-      $('btn-copy').textContent = 'Виділено';
-    }
+    // Plain http on a local network has no clipboard API, and a sandboxed page may be refused it.
+    const copied = (await navigator.clipboard?.writeText(field.value).then(() => true, () => false))
+      || document.execCommand('copy');
+    $('btn-copy').textContent = copied ? 'Скопійовано' : 'Виділено';
   };
   $('mode').addEventListener('click', (e) => {
     const b = e.target.closest('button');

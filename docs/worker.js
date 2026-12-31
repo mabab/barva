@@ -1,12 +1,14 @@
 // The engine lives here, so a long think never stalls the table's animation.
 import { loadEngine } from './engine.js';
 
-const wasm = fetch(new URL('barva.wasm', import.meta.url))
-  .then((res) => {
+// The one-file build (single.mjs) carries the module inside the worker.
+const bytes = globalThis.BARVA_WASM
+  ? Promise.resolve(globalThis.BARVA_WASM)
+  : fetch(new URL('barva.wasm', self.location)).then((res) => {
     if (!res.ok) throw new Error(`barva.wasm: HTTP ${res.status}`);
     return res.arrayBuffer();
-  })
-  .then((bytes) => WebAssembly.compile(bytes));
+  });
+const wasm = bytes.then((buffer) => WebAssembly.compile(buffer));
 const start = () => wasm.then((module) => loadEngine(module));
 let engine = start();
 

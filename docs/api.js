@@ -3,7 +3,8 @@
 
 import { serveRoom, visitRoom } from './peer.js';
 
-const worker = new Worker(new URL('worker.js', import.meta.url), { type: 'module' });
+// The one-file build (single.mjs) brings its own worker.
+const worker = globalThis.barvaWorker?.() ?? new Worker(new URL('worker.js', import.meta.url), { type: 'module' });
 const waiting = new Map();
 let next = 0;
 

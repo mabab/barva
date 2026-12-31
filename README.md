@@ -27,6 +27,11 @@ is found automatically, otherwise install LLVM's `lld` or set `BLOOD_WASM_LD`.
 ./build.sh
 ```
 
+For a host that serves pages in a CSP sandbox, or behind a password in the address, `node
+single.mjs` packs the whole game into one file, `dist/index.html`; a built copy is in the repository,
+so build it again after changing anything under `docs/`. There the browser keeps no
+storage, so names and settings are not remembered.
+
 ```bash
 node --test tests/engine.test.mjs
 ```

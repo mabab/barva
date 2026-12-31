@@ -71,7 +71,7 @@ function remember(seat) {
   try {
     sessionStorage.setItem(SEAT, JSON.stringify(seat));
   } catch {
-    // A reload will not find the way back.
+    keepInAddress(seat);
   }
 }
 
@@ -79,7 +79,11 @@ export function remembered() {
   try {
     return JSON.parse(sessionStorage.getItem(SEAT) ?? 'null');
   } catch {
-    return null;
+    // Only a reload gets the chair back: an address copied to a friend opens as an invitation.
+    const reloaded = performance.getEntriesByType('navigation')[0]?.type !== 'navigate';
+    const kept = new URLSearchParams(location.hash.slice(1));
+    if (!reloaded || !kept.has('seat')) return null;
+    return { code: kept.get('room'), token: kept.get('seat'), hosted: kept.has('host') };
   }
 }
 
@@ -87,6 +91,20 @@ export function forget() {
   try {
     sessionStorage.removeItem(SEAT);
   } catch {
-    // Nothing was kept.
+    keepInAddress(null);
   }
+}
+
+// A sandboxed page has no storage at all, so the seat rides in the address after '#'.
+function keepInAddress(seat) {
+  const url = new URL(location.href);
+  const kept = new URLSearchParams(url.hash.slice(1));
+  kept.delete('seat');
+  kept.delete('host');
+  if (seat) {
+    kept.set('seat', seat.token);
+    if (seat.hosted) kept.set('host', '1');
+  }
+  url.hash = kept.toString();
+  history.replaceState(null, '', url);
 }
